@@ -1,0 +1,6 @@
+*.dll
+*.gguf
+*.vcxproj
+*.user
+**/x64/
+**/llama/
