@@ -7,29 +7,37 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-	/*
-	 * Class:     com_example_seckill_search_service_LlmNativeService
-	 * Method:    initModel
-	 * Signature: (Ljava/lang/String;III)Z
-	 */
-	JNIEXPORT jboolean JNICALL Java_com_example_seckill_search_service_LlmNativeService_initModel
-	(JNIEnv*, jobject, jstring, jint, jint, jint);
+/*
+ * Class:     com_example_seckill_search_service_LlmNativeService
+ * Method:    initModel
+ * Signature: (Ljava/lang/String;III)Z
+ */
+JNIEXPORT jboolean JNICALL Java_com_example_seckill_search_service_LlmNativeService_initModel
+  (JNIEnv *, jobject, jstring, jint, jint, jint);
 
-	/*
-	 * Class:     com_example_seckill_search_service_LlmNativeService
-	 * Method:    batchInference
-	 * Signature: ([Ljava/lang/String;)[Ljava/lang/String;
-	 */
-	JNIEXPORT jobjectArray JNICALL Java_com_example_seckill_search_service_LlmNativeService_batchInference
-	(JNIEnv*, jobject, jobjectArray);
+/*
+ * Class:     com_example_seckill_search_service_LlmNativeService
+ * Method:    batchInference
+ * Signature: ([Ljava/lang/String;)[Ljava/lang/String;
+ */
+JNIEXPORT jobjectArray JNICALL Java_com_example_seckill_search_service_LlmNativeService_batchInference
+  (JNIEnv *, jobject, jobjectArray);
 
-	/*
-	 * Class:     com_example_seckill_search_service_LlmNativeService
-	 * Method:    freeModel
-	 * Signature: ()V
-	 */
-	JNIEXPORT void JNICALL Java_com_example_seckill_search_service_LlmNativeService_freeModel
-	(JNIEnv*, jobject);
+/*
+ * Class:     com_example_seckill_search_service_LlmNativeService
+ * Method:    getBatchEmbeddings
+ * Signature: ([Ljava/lang/String;)[F
+ */
+JNIEXPORT jfloatArray JNICALL Java_com_example_seckill_search_service_LlmNativeService_getBatchEmbeddings
+  (JNIEnv *, jobject, jobjectArray);
+
+/*
+ * Class:     com_example_seckill_search_service_LlmNativeService
+ * Method:    freeModel
+ * Signature: ()V
+ */
+JNIEXPORT void JNICALL Java_com_example_seckill_search_service_LlmNativeService_freeModel
+  (JNIEnv *, jobject);
 
 #ifdef __cplusplus
 }

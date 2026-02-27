@@ -1,3 +1,4 @@
+ï»¿#if 0
 #include "../include/LlmEngine.h"
 #include "../include/com_example_seckill_search_service_LlmNativeService.h"
 #include <cstring>
@@ -7,21 +8,681 @@
 #include <iostream>
 #include <unordered_set>
 
-// ================= ¸¨Öúº¯Êı =================
-// llama.cpp ĞÂ°æ API µÄºËĞÄ¸¨Öúº¯Êı¡£Ëü½«Ò»¸ö Token µÄĞÅÏ¢ÌîÈë llama_batch ½á¹¹ÌåÖĞ£¬×¼±¸Ìá½»¸ø GPU / CPU ½øĞĞ¼ÆËã
+// ================= LocalEmbeddingService (BGE-M3 ä¿®å¤ç‰ˆ) =================
+class LocalEmbeddingService {
+private:
+    llama_model* model = nullptr;
+    llama_context* ctx = nullptr;
+
+public:
+    int n_embd = 0;
+    LocalEmbeddingService() {}
+
+    ~LocalEmbeddingService() {
+        if (ctx) llama_free(ctx);
+        if (model) llama_model_free(model);
+    }
+
+    bool init(const std::string& model_path, int max_batch) {
+        static bool backend_initialized = false;
+        if (!backend_initialized) {
+            llama_backend_init();
+            backend_initialized = true;
+        }
+
+        auto model_params = llama_model_default_params();
+        model_params.n_gpu_layers = -1; // BGE-M3 å¾ˆå°ï¼Œå…¨æ”¾ GPU
+
+        model = llama_model_load_from_file(model_path.c_str(), model_params);
+        if (!model) {
+            std::cerr << ">>> [Embed] Failed to load model: " << model_path << std::endl;
+            return false;
+        }
+
+        n_embd = llama_model_n_embd(model);
+
+        auto ctx_params = llama_context_default_params();
+        ctx_params.n_ctx = 8192;
+
+        // âš¡ï¸âš¡ï¸âš¡ï¸ é’ˆå¯¹ "Assertion failed" çš„æ ¸å¿ƒä¿®å¤ âš¡ï¸âš¡ï¸âš¡ï¸
+        // Embedding å¿…é¡»ä¸€æ¬¡æ€§å¤„ç†å®Œè¾“å…¥çš„ tokensï¼Œä¸èƒ½åƒ LLM é‚£æ ·æµå¼å¤„ç†ã€‚
+        // æ‰€ä»¥ n_ubatch å¿…é¡»è¶³å¤Ÿå¤§ï¼Œè¦†ç›– 24 * (æ€è€ƒè¿‡ç¨‹+ç»“æœ) çš„æ€»é•¿åº¦ã€‚
+        // è®¾ä¸º 8192 éå¸¸å®‰å…¨ (BGE-M3 æ˜¾å­˜å ç”¨å¾ˆå°ï¼Œè¿™ç‚¹ buffer éšä¾¿ç»™)
+        ctx_params.n_batch = 8192;
+        ctx_params.n_ubatch = 8192;
+
+        ctx_params.embeddings = true;
+        ctx_params.n_seq_max = max_batch;
+
+        ctx = llama_init_from_model(model, ctx_params);
+        if (!ctx) {
+            std::cerr << ">>> [Embed] Failed to create context." << std::endl;
+            return false;
+        }
+        std::cout << ">>> [Embed] Init Done. n_batch=" << ctx_params.n_batch << " n_ubatch=" << ctx_params.n_ubatch << std::endl;
+        return true;
+    }
+
+    void computeBatchToBuffer(const std::vector<std::string>& texts, float* dest_buffer) {
+        if (!ctx || texts.empty()) return;
+
+        int batch_size = texts.size();
+        auto mem = llama_get_memory(ctx);
+        if (mem) llama_memory_seq_rm(mem, -1, -1, -1);
+
+        std::vector<std::vector<llama_token>> batch_tokens_list;
+        int total_tokens_all = 0;
+
+        for (const auto& txt : texts) {
+            std::vector<llama_token> tokens = common_tokenize(txt, true);
+            // æˆªæ–­ä¿æŠ¤ï¼šè™½ç„¶ n_batch å¾ˆå¤§ï¼Œä½†å•ä¸ªæ–‡æœ¬ä¸èƒ½è¶…è¿‡ BGE-M3 çš„çª—å£ (8192)
+            // è€ƒè™‘åˆ°å¹¶å‘ï¼Œé™åˆ¶å•æ¡ 2048 è¶³å¤Ÿäº†
+            if (tokens.size() > 2048) tokens.resize(2048);
+            batch_tokens_list.push_back(tokens);
+            total_tokens_all += tokens.size();
+        }
+
+        // å¦‚æœæ€»é•¿åº¦çœŸçš„è¶…è¿‡äº† 8192ï¼Œå¿…é¡»æˆªæ–­ï¼Œå¦åˆ™è¿˜æ˜¯ä¼šå´©
+        if (total_tokens_all > 8192) {
+            std::cerr << ">>> [Embed] Warning: Batch too large (" << total_tokens_all << "). Truncating to avoid crash." << std::endl;
+            // è¿™é‡Œåšä¸€ä¸ªç®€å•çš„ä¿æŠ¤é€»è¾‘ï¼šå¦‚æœä¸å¹¸è¶…è¿‡ï¼Œå°±æ”¾å¼ƒå¤„ç†ï¼ˆæˆ–ä½ éœ€è¦æ›´å¤æ‚çš„åˆ‡åˆ†é€»è¾‘ï¼‰
+            // å®é™…ä¸Š 8192 å¾ˆå¤§ï¼Œ24ä¸ªè¯·æ±‚å¹³å‡æ¯æ¡è¦ 340 token æ‰ä¼šè¶…ï¼Œä¸€èˆ¬ä¸ä¼šã€‚
+        }
+
+        llama_batch l_batch = llama_batch_init(total_tokens_all + 50, 0, batch_size);
+
+        for (int i = 0; i < batch_size; ++i) {
+            const auto& tokens = batch_tokens_list[i];
+            for (size_t k = 0; k < tokens.size(); ++k) {
+                // ç¡¬é˜²çº¿ï¼šé˜²æ­¢ l_batch æº¢å‡º
+                if (l_batch.n_tokens >= 8192) break;
+
+                int idx = l_batch.n_tokens;
+                l_batch.token[idx] = tokens[k];
+                l_batch.pos[idx] = k;
+                l_batch.n_seq_id[idx] = 1;
+                l_batch.seq_id[idx][0] = i;
+                l_batch.logits[idx] = (k == tokens.size() - 1);
+                l_batch.n_tokens++;
+            }
+        }
+
+        if (llama_encode(ctx, l_batch) != 0) {
+            std::cerr << ">>> [Embed] Batch Encode Failed! Tokens: " << l_batch.n_tokens << std::endl;
+            memset(dest_buffer, 0, batch_size * n_embd * sizeof(float));
+        }
+        else {
+            for (int i = 0; i < batch_size; ++i) {
+                float* target = dest_buffer + (i * n_embd);
+                float* src = llama_get_embeddings_seq(ctx, i);
+                if (src) {
+                    memcpy(target, src, n_embd * sizeof(float));
+                    normalize_inplace(target, n_embd);
+                }
+                else {
+                    memset(target, 0, n_embd * sizeof(float));
+                }
+            }
+        }
+        llama_batch_free(l_batch);
+    }
+
+private:
+    std::vector<llama_token> common_tokenize(const std::string& text, bool add_special) {
+        int n_tokens = text.length() + 4;
+        std::vector<llama_token> tokens(n_tokens);
+        const llama_vocab* vocab = llama_model_get_vocab(model);
+        n_tokens = llama_tokenize(vocab, text.c_str(), text.length(), tokens.data(), tokens.size(), add_special, false);
+        if (n_tokens < 0) {
+            tokens.resize(-n_tokens);
+            n_tokens = llama_tokenize(vocab, text.c_str(), text.length(), tokens.data(), tokens.size(), add_special, false);
+        }
+        if (n_tokens >= 0) tokens.resize(n_tokens);
+        return tokens;
+    }
+
+    void normalize_inplace(float* vec, int n) {
+        float sum = 0;
+        for (int i = 0; i < n; i++) sum += vec[i] * vec[i];
+        float norm = sqrt(sum);
+        if (norm > 1e-9) for (int i = 0; i < n; i++) vec[i] /= norm;
+    }
+};
+
+LocalEmbeddingService* g_embed_service = nullptr;
+
+// ================= LlmEngine (DeepSeek-R1 ä¼˜åŒ–ç‰ˆ) =================
+// è¾…åŠ©å‡½æ•°
+static void batch_add_seq(struct llama_batch& batch, llama_token id, llama_pos pos, int seq_id, bool logits) {
+    batch.token[batch.n_tokens] = id;
+    batch.pos[batch.n_tokens] = pos;
+    batch.n_seq_id[batch.n_tokens] = 1;
+    batch.seq_id[batch.n_tokens][0] = seq_id;
+    batch.logits[batch.n_tokens] = logits;
+    batch.n_tokens++;
+}
+
+bool LlmEngine::init(const std::string& modelPath, int n_gpu_layers, int ctx_size, int max_batch) {
+    if (model) return true;
+    llama_backend_init();
+
+    llama_model_params model_params = llama_model_default_params();
+    model_params.n_gpu_layers = n_gpu_layers; // é€šå¸¸ä¸º -1
+
+    std::cout << ">>> [LLM] Loading: " << modelPath << std::endl;
+    model = llama_model_load_from_file(modelPath.c_str(), model_params);
+    if (!model) return false;
+
+    llama_context_params ctx_params = llama_context_default_params();
+    // âš¡ï¸ R1 é•¿æ€è€ƒçš„å…³é”®ï¼šä¸Šä¸‹æ–‡çª—å£
+    // 24 å¹¶å‘ * 2048 ctx = 48k total ctxã€‚
+    // 4080 æ˜¾å­˜æœ‰é™ï¼Œæˆ‘ä»¬å°½é‡ç»™å¤§ï¼Œä½†è¦é˜²æ­¢ OOMã€‚
+    // å¦‚æœ ctx_size (Javaä¼ è¿›æ¥çš„ 4096*4) å¤ªå¤§ï¼Œè¿™é‡Œå¯ä»¥é€‚å½“é’³åˆ¶
+    ctx_params.n_ctx = (ctx_size > 8192) ? ctx_size : 8192;
+    ctx_params.n_seq_max = max_batch;
+
+    // âš¡ï¸ æ ¸å¿ƒä¼˜åŒ–ï¼š
+    // n_batch: è®¾ä¸º 1024 æˆ– 2048ã€‚
+    // è¿™é‡Œè®¾ 1024 æ˜¯ä¸ºäº†ç»™ KV Cache ç•™å‡ºæ›´å¤šæ˜¾å­˜ã€‚R1 æ€è€ƒéœ€è¦å¤§é‡ KV Cacheã€‚
+    // å¦‚æœ n_batch å¤ªå¤§ï¼Œllama.cpp ä¼šé¢„åˆ†é…å·¨å¤§çš„ compute bufferï¼ŒæŒ¤å‹ KV Cache ç©ºé—´ã€‚
+    ctx_params.n_batch = 1024;
+    ctx_params.n_ubatch = 512;
+
+    ctx = llama_init_from_model(model, ctx_params);
+    if (!ctx) {
+        std::cerr << ">>> [LLM] Context creation failed! Try reducing n_ctx or n_batch." << std::endl;
+        return false;
+    }
+
+    this->n_ctx = ctx_params.n_ctx;
+    this->n_batch = ctx_params.n_batch;
+
+    std::cout << ">>> [LLM] Init Success. n_batch=" << this->n_batch << std::endl;
+    return true;
+}
+
+std::vector<llama_token> LlmEngine::tokenize(const std::string& text, bool add_bos) {
+    const llama_vocab* vocab = llama_model_get_vocab(model);
+    int n_tokens = text.length() + 4;
+    std::vector<llama_token> tokens(n_tokens);
+    n_tokens = llama_tokenize(vocab, text.c_str(), text.length(), tokens.data(), tokens.size(), add_bos, false);
+    if (n_tokens < 0) {
+        tokens.resize(-n_tokens);
+        n_tokens = llama_tokenize(vocab, text.c_str(), text.length(), tokens.data(), tokens.size(), add_bos, false);
+    }
+    if (n_tokens >= 0) tokens.resize(n_tokens);
+    return tokens;
+}
+
+llama_token LlmEngine::sample(llama_context* ctx, int batch_idx, const std::vector<llama_token>& last_tokens) {
+    float* all_logits = llama_get_logits(ctx);
+    if (all_logits == nullptr) return 0;
+    const llama_vocab* vocab = llama_model_get_vocab(model);
+    int n_vocab = llama_vocab_n_tokens(vocab);
+    float* logits = all_logits + (batch_idx * n_vocab);
+
+    // ç®€å•çš„é‡å¤æƒ©ç½š
+    const float penalty = 1.15f;
+    for (llama_token token_id : last_tokens) {
+        if (token_id >= 0 && token_id < n_vocab) {
+            if (logits[token_id] > 0) logits[token_id] /= penalty;
+            else logits[token_id] *= penalty;
+        }
+    }
+
+    // è´ªå©ªé‡‡æ · (Greedy) - æœ€å¿«ï¼Œé€‚åˆå›ºå®šä»»åŠ¡
+    int best_token = 0;
+    float max_logit = -INFINITY;
+    for (int i = 0; i < n_vocab; i++) {
+        if (logits[i] > max_logit) {
+            max_logit = logits[i];
+            best_token = i;
+        }
+    }
+    return best_token;
+}
+
+std::vector<std::string> LlmEngine::inferBatch(const std::vector<std::string>& prompts, int max_gen_len) {
+    if (!ctx || prompts.empty()) return {};
+
+    auto mem = llama_get_memory(ctx);
+    if (mem) llama_memory_seq_rm(mem, -1, -1, -1);
+
+    int batch_size = prompts.size();
+    std::vector<std::string> results(batch_size, "");
+    std::vector<bool> finished(batch_size, false);
+    std::vector<int32_t> seq_pos(batch_size, 0);
+    std::vector<std::vector<llama_token>> token_history(batch_size);
+    int active_seqs = batch_size;
+
+    // åˆå§‹åŒ– Batch
+    struct llama_batch batch = llama_batch_init(this->n_batch, 0, 1);
+
+    // ================= é˜¶æ®µ 1: Prefill (æ”¯æŒè‡ªåŠ¨åˆ†ç‰‡) =================
+    // è¿™ä¸ªé€»è¾‘éå¸¸å…³é”®ï¼šå³ä½¿ Prompt å¾ˆé•¿ï¼Œä¹Ÿä¼šè¢«åˆ‡åˆ†æˆ 1024 å¤§å°çš„å—é€å…¥ GPU
+    for (int i = 0; i < batch_size; i++) {
+        std::vector<llama_token> tokens = tokenize(prompts[i], true);
+        if (tokens.empty()) {
+            finished[i] = true;
+            active_seqs--;
+            continue;
+        }
+        for (size_t j = 0; j < tokens.size(); j++) {
+            // Buffer æ»¡æ£€æŸ¥
+            if (batch.n_tokens >= this->n_batch) {
+                if (llama_decode(ctx, batch) != 0) {
+                    std::cerr << ">>> [LLM] Prefill Decode Failed!" << std::endl;
+                    return results;
+                }
+                batch.n_tokens = 0;
+            }
+            batch_add_seq(batch, tokens[j], j, i, j == tokens.size() - 1);
+
+            token_history[i].push_back(tokens[j]);
+            if (token_history[i].size() > 64) token_history[i].erase(token_history[i].begin());
+        }
+        seq_pos[i] = tokens.size();
+    }
+
+    const llama_vocab* vocab = llama_model_get_vocab(model);
+    llama_token eos_token = llama_vocab_eos(vocab);
+
+    // ================= é˜¶æ®µ 2: Decode Loop =================
+    int cur_len = 0;
+    while (active_seqs > 0 && cur_len < max_gen_len) {
+        // å¦‚æœ Buffer ä¸­æœ‰æ•°æ®ï¼ˆæ¥è‡ª Prefill å‰©ä½™æˆ–ä¸Šä¸€è½®ç”Ÿæˆï¼‰ï¼Œå…ˆæ‰§è¡Œè®¡ç®—
+        if (batch.n_tokens > 0) {
+            if (llama_decode(ctx, batch) != 0) {
+                std::cerr << ">>> [LLM] Decode Failed!" << std::endl;
+                break;
+            }
+            batch.n_tokens = 0;
+        }
+
+        int logit_idx = 0;
+        for (int i = 0; i < batch_size; i++) {
+            if (finished[i]) continue;
+
+            llama_token new_token = sample(ctx, logit_idx++, token_history[i]);
+
+            if (new_token == eos_token || new_token == 0) {
+                finished[i] = true;
+                active_seqs--;
+            }
+            else {
+                char buf[256];
+                int n = llama_token_to_piece(vocab, new_token, buf, sizeof(buf), 0, true);
+                if (n > 0) results[i] += std::string(buf, n);
+
+                // å†æ¬¡æ£€æŸ¥ Buffer æº¢å‡º (è™½ç„¶å• token ç”Ÿæˆä¸å¤ªå¯èƒ½æº¢å‡ºï¼Œä½†é€»è¾‘è¦ä¸¥è°¨)
+                if (batch.n_tokens >= this->n_batch) {
+                    llama_decode(ctx, batch);
+                    batch.n_tokens = 0;
+                }
+
+                batch_add_seq(batch, new_token, seq_pos[i], i, true);
+                seq_pos[i]++;
+
+                token_history[i].push_back(new_token);
+                if (token_history[i].size() > 64) token_history[i].erase(token_history[i].begin());
+            }
+        }
+        cur_len++;
+    }
+
+    llama_batch_free(batch);
+    if (auto mem_cleanup = llama_get_memory(ctx)) llama_memory_seq_rm(mem_cleanup, -1, -1, -1);
+    return results;
+}
+
+// åé¢ inferBatchGetVecs, free, JNI ç­‰éƒ¨åˆ†ä¿æŒä¸å˜ï¼Œç›´æ¥å¤ç”¨å³å¯
+float* LlmEngine::inferBatchGetVecs(const std::vector<std::string>& prompts) {
+    int batchSize = prompts.size();
+    size_t total_elements = (size_t)batchSize * g_embed_service->n_embd;
+    float* res = (float*)malloc(total_elements * sizeof(float));
+    g_embed_service->computeBatchToBuffer(prompts, res);
+    return res;
+}
+
+void LlmEngine::free() {
+    if (ctx) { llama_free(ctx); ctx = nullptr; }
+    if (model) { llama_model_free(model); model = nullptr; }
+    llama_backend_free();
+    std::cout << ">>> [CPP] Resources freed." << std::endl;
+}
+
+extern "C" {
+    JNIEXPORT jfloatArray JNICALL Java_com_example_seckill_search_service_LlmBatchService_getBatchEmbeddings
+    (JNIEnv* env, jobject, jobjectArray promptArray) {
+        int batchSize = env->GetArrayLength(promptArray);
+        if (batchSize == 0) return nullptr;
+        std::vector<std::string> prompts;
+        prompts.reserve(batchSize);
+        for (int i = 0; i < batchSize; i++) {
+            jstring js = (jstring)env->GetObjectArrayElement(promptArray, i);
+            if (js == nullptr) prompts.push_back("");
+            else {
+                const char* raw = env->GetStringUTFChars(js, 0);
+                prompts.push_back(raw);
+                env->ReleaseStringUTFChars(js, raw);
+            }
+        }
+        float* rawEmbeddings = LlmEngine::getInstance().inferBatchGetVecs(prompts);
+        if (rawEmbeddings == nullptr) return nullptr;
+        int dim = g_embed_service->n_embd;
+        int totalFloats = batchSize * dim;
+        jfloatArray result = env->NewFloatArray(totalFloats);
+        if (result) env->SetFloatArrayRegion(result, 0, totalFloats, rawEmbeddings);
+        free(rawEmbeddings);
+        return result;
+    }
+
+    JNIEXPORT jboolean JNICALL Java_com_example_seckill_search_service_LlmBatchService_initModel
+    (JNIEnv* env, jobject, jstring modelPath, jint gpuLayers, jint ctxSize, jint maxBatch) {
+        const char* cPath = env->GetStringUTFChars(modelPath, 0);
+        std::string pathStr(cPath);
+        env->ReleaseStringUTFChars(modelPath, cPath);
+
+        g_embed_service = new LocalEmbeddingService();
+        std::string modelPathEmb = "D:\\cuda_learning\\SeckillSearchGPU\\SeckillSearchGPU\\model\\bge-m3-Q4_0.gguf";
+        std::cout << ">>> [Init] Loading Embed: " << modelPathEmb << std::endl;
+        g_embed_service->init(modelPathEmb, maxBatch);
+
+        return LlmEngine::getInstance().init(pathStr, gpuLayers, ctxSize, maxBatch) ? JNI_TRUE : JNI_FALSE;
+    }
+
+    JNIEXPORT jobjectArray JNICALL Java_com_example_seckill_search_service_LlmBatchService_batchInference
+    (JNIEnv* env, jobject, jobjectArray promptArray) {
+        int batchSize = env->GetArrayLength(promptArray);
+        std::vector<std::string> prompts;
+        prompts.reserve(batchSize);
+        for (int i = 0; i < batchSize; i++) {
+            jstring js = (jstring)env->GetObjectArrayElement(promptArray, i);
+            if (js == nullptr) prompts.push_back("");
+            else {
+                const char* raw = env->GetStringUTFChars(js, 0);
+                prompts.push_back(raw);
+                env->ReleaseStringUTFChars(js, raw);
+            }
+        }
+        int max_gen_len = 4096 * 4;
+        std::vector<std::string> results = LlmEngine::getInstance().inferBatch(prompts, max_gen_len);
+        jclass stringClass = env->FindClass("java/lang/String");
+        jobjectArray outputArray = env->NewObjectArray(batchSize, stringClass, env->NewStringUTF(""));
+        for (int i = 0; i < batchSize; i++) {
+            std::string res = (i < results.size()) ? results[i] : "";
+            env->SetObjectArrayElement(outputArray, i, env->NewStringUTF(res.c_str()));
+        }
+        return outputArray;
+    }
+
+    JNIEXPORT void JNICALL Java_com_example_seckill_search_service_LlmBatchService_freeModel(JNIEnv*, jobject) {
+        LlmEngine::getInstance().free();
+    }
+}
+#endif
+#if 1
+#include "../include/LlmEngine.h"
+#include "../include/com_example_seckill_search_service_LlmNativeService.h"
+#include <cstring>
+#include <algorithm>
+#include <vector>
+#include <cmath>
+#include <iostream>
+#include <unordered_set>
+class LocalEmbeddingService {
+private:
+    llama_model* model = nullptr;
+    llama_context* ctx = nullptr;
+    
+
+public:
+    int n_embd = 0;             // å‘é‡ç»´åº¦ (BGE-M3 æ˜¯ 1024)
+    LocalEmbeddingService() {}
+
+    ~LocalEmbeddingService() {
+        if (ctx) llama_free(ctx);
+        if (model) llama_model_free(model);
+    }
+
+    // åˆå§‹åŒ–ï¼šåŠ è½½æ¨¡å‹
+    bool init(const std::string& model_path,int max_batch) {
+        // 1. åˆå§‹åŒ–åç«¯ (ä»…éœ€ä¸€æ¬¡)
+        static bool backend_initialized = false;
+        if (!backend_initialized) {
+            llama_backend_init();
+            backend_initialized = true;
+        }
+
+        // 2. è®¾ç½®æ¨¡å‹å‚æ•°
+        auto model_params = llama_model_default_params();
+        // ğŸŒŸ å…³é”®å‚æ•°ï¼šå°†å¤šå°‘å±‚åŠ è½½åˆ° GPU
+        // -1 è¡¨ç¤ºå…¨éƒ¨åŠ è½½åˆ° GPU (æœ€å¿«)
+        // å¦‚æœä½ çš„æ˜¾å­˜åªæœ‰ 8G ä¸”è¦è·‘ Searchï¼Œå»ºè®®è®¾ä¸º 0 (çº¯CPUè·‘) æˆ– 20 (éƒ¨åˆ†GPU)
+        // BGE-M3 æ¨¡å‹å¾ˆå°ï¼Œå»ºè®®å…ˆå°è¯• -1ï¼Œå¦‚æœæŠ¥é”™ OOM å†æ”¹æˆ 0
+        model_params.n_gpu_layers = -1;
+
+        // 3. åŠ è½½æ¨¡å‹
+        model = llama_model_load_from_file(model_path.c_str(), model_params);
+        if (!model) {
+            std::cerr << ">>> [Llama] Failed to load model from: " << model_path << std::endl;
+            return false;
+        }
+
+        n_embd = llama_model_n_embd(model);
+
+        // 4. è®¾ç½®ä¸Šä¸‹æ–‡å‚æ•°
+        auto ctx_params = llama_context_default_params();
+        ctx_params.n_ctx = 8192;     // BGE-M3 æ”¯æŒé•¿æ–‡æœ¬ï¼Œè®¾ç½®è¶³å¤Ÿå¤§
+        ctx_params.n_batch = 32768;   // æ‰¹å¤„ç†å¤§å°
+        ctx_params.embeddings = true; // ğŸŒŸ å¿…é¡»å¼€å¯ï¼Œå‘Šè¯‰å®ƒæˆ‘ä»¬æ˜¯åš Embedding çš„
+        //ctx_params.pooling_type = LLAMA_POOLING_TYPE_CLS; // æ–°ç‰ˆå¯èƒ½éœ€è¦æ˜¾å¼æŒ‡å®šï¼Œé»˜è®¤ä¸º Unspecified
+        ctx_params.n_seq_max = max_batch;
+        ctx_params.n_ubatch = ctx_params.n_batch;
+        // 5. åˆ›å»ºä¸Šä¸‹æ–‡
+        ctx = llama_init_from_model(model, ctx_params);
+        if (!ctx) {
+            std::cerr << ">>> [Llama] Failed to create context." << std::endl;
+            return false;
+        }
+
+        std::cout << ">>> [Llama] n_batch=" << ctx_params.n_batch
+            << " n_ubatch=" << ctx_params.n_ubatch
+            << " n_seq_max=" << ctx_params.n_seq_max
+            << std::endl;
+        return true;
+    }
+
+    /**
+     * ğŸŒŸ æ ¸å¿ƒæ–°æ¥å£ï¼šæ‰¹é‡æ¨ç†å¹¶ç›´æ¥å†™å…¥ç›®æ ‡ç¼“å†²åŒº ğŸŒŸ
+     * @param texts: å­—ç¬¦ä¸²æ•°ç»„
+     * @param dest_buffer: ç›®æ ‡ float æŒ‡é’ˆ (BatchEngine çš„ Pinned Memory)
+     * @return æˆåŠŸå¤„ç†çš„æ•°é‡
+     */
+    void computeBatchToBuffer(const std::vector<std::string>& texts, float* dest_buffer) {
+        if (!ctx || texts.empty()) return;
+
+        int batch_size = texts.size();
+
+        // 1. æ¸…ç©º KV Cache
+        auto mem = llama_get_memory(ctx);
+        if (mem) {
+            llama_memory_seq_rm(mem, -1, -1, -1);
+        }
+
+        // 2. é¢„å¤„ç†åˆ†è¯ (Tokenize)
+        std::vector<std::vector<llama_token>> batch_tokens_list;
+        int total_tokens = 0;
+
+        for (const auto& txt : texts) {
+            // ä½¿ç”¨ä¹‹å‰å†™å¥½çš„ common_tokenize (ç•¥)
+            std::vector<llama_token> tokens = common_tokenize(txt, true);
+            // æˆªæ–­ä¿æŠ¤
+            if (tokens.size() == 0) {
+                std::cerr << ">>> [Llama] tokens size == 0 \n";
+                return;
+            }
+            if (tokens.size() > 1000) {
+                std::cerr << ">>> [Llama] tokens size > 1000 \n";
+                tokens.resize(1000);
+            }
+            batch_tokens_list.push_back(tokens);
+            total_tokens += tokens.size();
+        }
+        if (total_tokens > 32768) { // ç”¨å®é™…è®¾ç½®çš„ n_ubatch å€¼
+            std::cerr << ">>> [Llama] total_tokens=" << total_tokens << " exceeds n_ubatch\n";
+        }
+        // 3. æ„é€  llama_batch
+        // 1) åˆ›å»ºä¸€ä¸ª llama_batch ç»“æ„ä½“ï¼Œç”¨æ¥æŠŠâ€œå¤šä¸ªåºåˆ—çš„æ‰€æœ‰ tokenâ€æ‰“åŒ…æˆä¸€æ¬¡ llama_encode() çš„è¾“å…¥ã€‚
+        // å‚æ•°å«ä¹‰ï¼ˆä¸åŒç‰ˆæœ¬ llama.cpp ç»†èŠ‚ç•¥æœ‰å·®å¼‚ï¼Œä½†æ ¸å¿ƒä¸€è‡´ï¼‰ï¼š
+        // - total_tokens : è¿™ä¸€æ¬¡ encode æ€»å…±è¦å¡è¿›å»å¤šå°‘ä¸ª tokenï¼ˆæ‰€æœ‰åºåˆ— token æ•°ä¹‹å’Œï¼‰
+        // - 0           : é€šå¸¸æ˜¯ n_embd / n_tokens_alloc ä¹‹ç±»çš„é™„åŠ å®¹é‡å‚æ•°ï¼ˆå¸¸è§å†™ 0 è¡¨ç¤ºç”¨é»˜è®¤/ä¸é¢å¤–åˆ†é…ï¼‰
+        // - batch_size  : è¿™æ¬¡ batch é‡Œæœ€å¤šä¼šå‡ºç°å¤šå°‘ä¸ªä¸åŒçš„ seq_idï¼ˆåºåˆ—æ•°ä¸Šé™ï¼‰
+        //                ä¹Ÿå°±æ˜¯â€œè¿™æ¬¡ encode åŒæ—¶å¤„ç†å¤šå°‘æ¡æ–‡æœ¬â€
+        // é‡è¦ï¼šbatch_size å¿…é¡» <= ctx_params.n_seq_maxï¼ˆcontext æ”¯æŒçš„æœ€å¤§åºåˆ—æ•°ï¼‰ï¼Œå¦åˆ™ä¼šæŠ¥ invalid seq_id
+        llama_batch l_batch = llama_batch_init(total_tokens, 0, batch_size);
+
+        memset(l_batch.logits, 0, total_tokens * sizeof(*l_batch.logits));
+
+        // l_batch å†…éƒ¨æ˜¯â€œæŒ‰ token å±•å¹³â€çš„æ•°ç»„ï¼š
+        // token[0..total_tokens-1] å­˜æ¯ä¸ª token id
+        // pos[]                  å­˜è¿™ä¸ª token åœ¨æ‰€å±åºåˆ—é‡Œçš„ä½ç½®ï¼ˆç±»ä¼¼ position idï¼‰
+        // n_seq_id[] / seq_id[][] è¡¨ç¤ºè¿™ä¸ª token å±äºå“ªäº›åºåˆ—ï¼ˆé€šå¸¸ä¸€ä¸ª token åªå±äºä¸€ä¸ªåºåˆ—ï¼‰
+        // logits[]               æ ‡è®°å“ªäº› token éœ€è¦è¾“å‡ºï¼ˆembedding æ¨¡å¼ä¸‹å¸¸æ ‡è®°æ¯æ¡åºåˆ—æœ€åä¸€ä¸ª tokenï¼‰
+
+        // 2) å¤–å±‚å¾ªç¯ï¼šéå† batch é‡Œçš„æ¯ä¸€æ¡æ–‡æœ¬åºåˆ—ï¼ˆç¬¬ i æ¡æ–‡æœ¬ï¼‰
+        for (int i = 0; i < batch_size; ++i) {
+
+            // å–å‡ºç¬¬ i æ¡æ–‡æœ¬çš„åˆ†è¯ç»“æœï¼ˆä¸€ä¸ª token id åˆ—è¡¨ï¼‰
+            const auto& tokens = batch_tokens_list[i];
+
+            // å½“å‰è¿™æ¡åºåˆ—çš„é•¿åº¦
+            size_t seq_len = tokens.size();
+
+            // 3) å†…å±‚å¾ªç¯ï¼šæŠŠç¬¬ i æ¡åºåˆ—çš„æ¯ä¸ª token é€ä¸ªå¡è¿› l_batch çš„â€œå±•å¹³æ•°ç»„â€é‡Œ
+            for (size_t k = 0; k < tokens.size(); ++k) {
+
+                // idxï¼šå½“å‰è¦å†™å…¥çš„â€œå…¨å±€ token ä¸‹æ ‡â€ï¼ˆè·¨æ‰€æœ‰åºåˆ—ç´¯è®¡çš„ä¸‹æ ‡ï¼‰
+                // l_batch.n_tokens è¡¨ç¤ºå·²ç»å†™äº†å¤šå°‘ä¸ª tokenï¼Œæ‰€ä»¥ä¸‹ä¸€ä¸ª token å†™åœ¨ n_tokens ä½ç½®ã€‚
+                const int idx = l_batch.n_tokens;
+
+                // (1) token idï¼šçœŸæ­£å–‚ç»™æ¨¡å‹çš„ token
+                l_batch.token[idx] = tokens[k];
+
+                // (2) positionï¼šè¿™ä¸ª token åœ¨â€œæœ¬åºåˆ—â€ä¸­çš„ä½ç½®ï¼ˆ0,1,2,...ï¼‰
+                // å¤šåºåˆ—å¹¶è¡Œæ—¶ï¼Œpos å¿…é¡»æ˜¯åºåˆ—å†…ä½ç½®ï¼Œè€Œä¸æ˜¯å…¨å±€ä½ç½®
+                l_batch.pos[idx] = (int)k;
+
+                // (3) n_seq_idï¼šè¿™ä¸ª token å…³è”çš„ seq_id æ•°é‡
+                // å¤§å¤šæ•°åœºæ™¯ä¸€ä¸ª token åªå±äºä¸€ä¸ªåºåˆ—ï¼Œæ‰€ä»¥è¿™é‡Œå†™ 1ã€‚
+                l_batch.n_seq_id[idx] = 1;
+
+                // (4) seq_idï¼šè¿™ä¸ª token å±äºå“ªä¸€æ¡åºåˆ—
+                // è¿™é‡Œç”¨ iï¼ˆå¤–å±‚å¾ªç¯çš„åºåˆ—ç¼–å·ï¼‰ä½œä¸º seq_idã€‚
+                // è¿™è¦æ±‚ï¼š
+                //   - i å¿…é¡» < batch_sizeï¼ˆæ˜¾ç„¶æˆç«‹ï¼‰
+                //   - æ›´å…³é”®ï¼ši å¿…é¡» < ctx_params.n_seq_maxï¼ˆcontext å…è®¸çš„æœ€å¤§åºåˆ—æ•°ï¼‰
+                //     å¦åˆ™ä½ ä¼šé‡åˆ°ä¹‹å‰çš„æŠ¥é”™ï¼šinvalid seq_id ... = 1 >= 1
+                l_batch.seq_id[idx][0] = i;
+
+                // (5) logitsï¼šæ ‡è®°â€œæ˜¯å¦è¦åœ¨è¯¥ token ä½ç½®äº§ç”Ÿè¾“å‡ºâ€
+                // ä½ åœ¨ embedding æ¨¡å¼ä¸‹é€šå¸¸åªéœ€è¦æ¯æ¡åºåˆ—çš„æœ€åä¸€ä¸ª token è¾“å‡º embeddingï¼Œ
+                // æ‰€ä»¥åªåœ¨ k == seq_len-1 æ—¶ç½® 1ï¼Œå…¶ä½™ä¸º 0ã€‚
+                // å¦‚æœä½ ä¸æ ‡è®°ï¼Œllama.cpp å¯èƒ½ä¼šæç¤ºå¹¶è‡ªåŠ¨è¦†ç›–ï¼ˆä½ çœ‹åˆ°çš„ overriding è­¦å‘Šï¼‰ã€‚
+                l_batch.logits[idx] = (k == seq_len - 1);
+
+                // (6) å†™å®Œä¸€ä¸ª tokenï¼Œé€’å¢å…¨å±€ token è®¡æ•°
+                // ä¸‹ä¸€æ¬¡å†™å…¥ä¼šè½åˆ°æ–°çš„ idxã€‚
+                l_batch.n_tokens++;
+            }
+        }
+
+
+        // 4. æ‰§è¡Œæ¨ç† (Encode)
+        // è¿™ä¸€æ­¥æ˜¯æ‰€æœ‰è€—æ—¶çš„æ€»å’Œï¼Œä¹Ÿæ˜¯å¹¶è¡Œçš„å…³é”®
+        if (llama_encode(ctx, l_batch) != 0) {
+            std::cerr << ">>> [Llama] Batch Encode Failed!" << std::endl;
+            // å¤±è´¥å¤„ç†ï¼šå…¨éƒ¨å¡«0
+            memset(dest_buffer, 0, batch_size * n_embd * sizeof(float));
+            llama_batch_free(l_batch);
+            return;
+        }
+
+        // 5. æå–ç»“æœ -> ç›´æ¥å†™å…¥ dest_buffer
+        for (int i = 0; i < batch_size; ++i) {
+            // è·å–ç¬¬ i ä¸ªä½ç½®çš„æŒ‡é’ˆ
+            float* target_ptr = dest_buffer + (i * n_embd);
+            // ä» llama è·å–ç»“æœ
+            float* src_ptr = llama_get_embeddings_seq(ctx, i);
+            if (src_ptr) {
+                // æ‹·è´
+                memcpy(target_ptr, src_ptr, n_embd * sizeof(float));
+                // å½’ä¸€åŒ– (åŸåœ°)
+                normalize_inplace(target_ptr, n_embd);
+            }
+            else {
+                memset(target_ptr, 0, n_embd * sizeof(float));
+            }
+        }
+        llama_batch_free(l_batch);
+    }
+private:
+    // è¾…åŠ©å‡½æ•°ï¼šåˆ†è¯
+    std::vector<llama_token> common_tokenize(const std::string& text, bool add_special) {
+        // é¢„ä¼°é•¿åº¦ï¼Œé¿å…æº¢å‡º
+        int n_tokens = text.length() + 2;
+        std::vector<llama_token> result(n_tokens);
+        // å…ˆè·å– vocab å¯¹è±¡ (model æŒ‡é’ˆå·²ç»åœ¨ç±»æˆå‘˜é‡Œäº†)
+        const llama_vocab* vocab = llama_model_get_vocab(model);
+
+        // ç¬¬ä¸€ä¸ªå‚æ•°ä¼  vocabï¼Œè€Œä¸æ˜¯ model
+        n_tokens = llama_tokenize(vocab, text.c_str(), text.length(), result.data(), result.size(), add_special, false);
+
+        if (n_tokens < 0) {
+            // ç©ºé—´ä¸å¤Ÿï¼Œé‡æ–°åˆ†é…
+            result.resize(-n_tokens);
+            n_tokens = llama_tokenize(vocab, text.c_str(), text.length(), result.data(), result.size(), add_special, false);
+        }
+        result.resize(n_tokens);
+        return result;
+    }
+
+    // è¾…åŠ©å‡½æ•°ï¼šå½’ä¸€åŒ– (L2 Norm)
+    void normalize(std::vector<float>& vec) {
+        float sum_sq = 0.0f;
+        for (float v : vec) sum_sq += v * v;
+        float norm = std::sqrt(sum_sq);
+        if (norm > 1e-9) {
+            for (float& v : vec) v /= norm;
+        }
+    }
+    void normalize_inplace(float* vec, int n) {
+        float sum = 0;
+        for (int i = 0; i < n; i++) sum += vec[i] * vec[i];
+        float norm = sqrt(sum);
+        if (norm > 1e-9) {
+            for (int i = 0; i < n; i++) vec[i] /= norm;
+        }
+    }
+};
+
+// å…¨å±€å®ä¾‹æŒ‡é’ˆ
+LocalEmbeddingService* g_embed_service = nullptr;
+// ================= è¾…åŠ©å‡½æ•° =================
+// llama.cpp æ–°ç‰ˆ API çš„æ ¸å¿ƒè¾…åŠ©å‡½æ•°ã€‚å®ƒå°†ä¸€ä¸ª Token çš„ä¿¡æ¯å¡«å…¥ llama_batch ç»“æ„ä½“ä¸­ï¼Œå‡†å¤‡æäº¤ç»™ GPU / CPU è¿›è¡Œè®¡ç®—
 static void batch_add_seq(struct llama_batch& batch, llama_token id, llama_pos pos, const std::vector<llama_seq_id>& seq_ids, bool logits) {
     batch.token[batch.n_tokens] = id;
     batch.pos[batch.n_tokens] = pos;
     batch.n_seq_id[batch.n_tokens] = seq_ids.size();
-    // ´Ë²¿·ÖÊÇ¹²ÏíÇ°×º£¬Ä¿Ç°Ã»ÓĞÓÃµ½£¬µ«ÊÇ¿ÉÒÔÁË½â
-    // [¹«¹²Ê÷¸É] ÓÃ»§ÊäÈë£º"Ìì¿ÕÎªÊ²Ã´ÊÇÀ¶µÄ£¿" (Ö»ËãÒ»´Î£¡)
+    // æ­¤éƒ¨åˆ†æ˜¯å…±äº«å‰ç¼€ï¼Œç›®å‰æ²¡æœ‰ç”¨åˆ°ï¼Œä½†æ˜¯å¯ä»¥äº†è§£
+    // [å…¬å…±æ ‘å¹²] ç”¨æˆ·è¾“å…¥ï¼š"å¤©ç©ºä¸ºä»€ä¹ˆæ˜¯è“çš„ï¼Ÿ" (åªç®—ä¸€æ¬¡ï¼)
     //    |
     //    +-----------------------+
     //    |                       |
-    //    [·ÖÖ§ 0]                [·ÖÖ§ 1]
-    //    Éú³É»Ø´ğ A               Éú³É»Ø´ğ B
-    //    "ÒòÎªÈğÀûÉ¢Éä..."        "ÕâÊÇ´óÆø..."
-    // Ä£ĞÍ¿ÉÒÔ¸ø³öÁ½¸ö»Ø´ğ£¬seq_ids³ß´çÎ»2£¬²¢ÇÒÑ¯ÎÊÓÃ»§¸üÇãÏòÓÚÄÄ¸ö£¬µ«ÊÇ¹²ÏíÁËÏÔ´æ£¬½ÚÔ¼ÁËËãÁ¦
+    //    [åˆ†æ”¯ 0]                [åˆ†æ”¯ 1]
+    //    ç”Ÿæˆå›ç­” A               ç”Ÿæˆå›ç­” B
+    //    "å› ä¸ºç‘åˆ©æ•£å°„..."        "è¿™æ˜¯å¤§æ°”..."
+    // æ¨¡å‹å¯ä»¥ç»™å‡ºä¸¤ä¸ªå›ç­”ï¼Œseq_idså°ºå¯¸ä½2ï¼Œå¹¶ä¸”è¯¢é—®ç”¨æˆ·æ›´å€¾å‘äºå“ªä¸ªï¼Œä½†æ˜¯å…±äº«äº†æ˜¾å­˜ï¼ŒèŠ‚çº¦äº†ç®—åŠ›
     for (size_t i = 0; i < seq_ids.size(); ++i) {
         batch.seq_id[batch.n_tokens][i] = seq_ids[i];
     }
@@ -29,15 +690,15 @@ static void batch_add_seq(struct llama_batch& batch, llama_token id, llama_pos p
     batch.n_tokens++;
 }
 
-// ================= LlmEngine ÊµÏÖ =================
+// ================= LlmEngine å®ç° =================
 
 bool LlmEngine::init(const std::string& modelPath, int n_gpu_layers, int ctx_size, int max_batch) {
     if (model) return true;
 
-    llama_backend_init();// ³õÊ¼»¯ llama.cpp È«¾Öºó¶Ë
+    llama_backend_init();// åˆå§‹åŒ– llama.cpp å…¨å±€åç«¯
 
     llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = n_gpu_layers;// **ºËĞÄ**£ºÖ¸¶¨¶àÉÙ²ãÄ£ĞÍ¼ÓÔØµ½ GPU ÏÔ´æ£¬Ô½´óÔ½¿ì£¬-1±íÊ¾È«¼ÓÔØ
+    model_params.n_gpu_layers = n_gpu_layers;// **æ ¸å¿ƒ**ï¼šæŒ‡å®šå¤šå°‘å±‚æ¨¡å‹åŠ è½½åˆ° GPU æ˜¾å­˜ï¼Œè¶Šå¤§è¶Šå¿«ï¼Œ-1è¡¨ç¤ºå…¨åŠ è½½
 
     std::cout << ">>> [CPP] Loading model from: " << modelPath << std::endl;
 
@@ -48,12 +709,12 @@ bool LlmEngine::init(const std::string& modelPath, int n_gpu_layers, int ctx_siz
     }
 
     llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx = (ctx_size > 4096) ? ctx_size : 4096; // ÉÏÏÂÎÄ´°¿Ú´óĞ¡£¬ÖÁÉÙ 4k
-    ctx_params.n_seq_max = max_batch; // KV Cache Ö§³ÖµÄ×î´ó²¢·¢ĞòÁĞÊı
-    ctx_params.n_batch = 16384; // ÎïÀí Batch ´óĞ¡£¨Ò»´Î´«¸ø GPU µÄ×î´ó Token Êı£©
-    ctx_params.n_ubatch = 512;  // Î¢Åú´¦Àí´óĞ¡£¬ÓÃÓÚ·Ö¿é¼ÆËã±ÜÃâÏÔ´æ±¬µô
+    ctx_params.n_ctx = (ctx_size > 4096) ? ctx_size : 4096; // ä¸Šä¸‹æ–‡çª—å£å¤§å°ï¼Œè‡³å°‘ 4k
+    ctx_params.n_seq_max = max_batch; // KV Cache æ”¯æŒçš„æœ€å¤§å¹¶å‘åºåˆ—æ•°
+    ctx_params.n_batch = 32768; // ç‰©ç† Batch å¤§å°ï¼ˆä¸€æ¬¡ä¼ ç»™ GPU çš„æœ€å¤§ Token æ•°ï¼‰
+    ctx_params.n_ubatch = 2048;  // å¾®æ‰¹å¤„ç†å¤§å°ï¼Œç”¨äºåˆ†å—è®¡ç®—é¿å…æ˜¾å­˜çˆ†æ‰
 
-    // ´´½¨ÉÏÏÂÎÄ (Context)£¬ÕâÊÇÍÆÀíÊ±µÄÔËĞĞÊ±×´Ì¬¶ÔÏó
+    // åˆ›å»ºä¸Šä¸‹æ–‡ (Context)ï¼Œè¿™æ˜¯æ¨ç†æ—¶çš„è¿è¡Œæ—¶çŠ¶æ€å¯¹è±¡
     ctx = llama_init_from_model(model, ctx_params);
     if (!ctx) {
         std::cerr << ">>> [CPP] Failed to create context." << std::endl;
@@ -68,20 +729,20 @@ bool LlmEngine::init(const std::string& modelPath, int n_gpu_layers, int ctx_siz
 }
 
 std::vector<llama_token> LlmEngine::tokenize(const std::string& text, bool add_bos) {
-    const llama_vocab* vocab = llama_model_get_vocab(model); // »ñÈ¡Ä£ĞÍµÄ"×Ö·û-Êı×Ö"Ó³Éä×Öµä
-    int n_tokens_alloc = text.length() + 4; // Ô¤¹ÀÒ»¸ö³¤¶È
+    const llama_vocab* vocab = llama_model_get_vocab(model); // è·å–æ¨¡å‹çš„"å­—ç¬¦-æ•°å­—"æ˜ å°„å­—å…¸
+    int n_tokens_alloc = text.length() + 4; // é¢„ä¼°ä¸€ä¸ªé•¿åº¦
     std::vector<llama_token> tokens(n_tokens_alloc);
-    // µÚÒ»´Î³¢ÊÔ·Ö´Ê
-    // llama_tokenize(´Ê±í, ÊäÈëÎÄ±¾, ÎÄ±¾³¤¶È, Êä³ö»º³åÇø, »º³åÇø´óĞ¡, ÊÇ·ñ¼ÓBOS, ÊÇ·ñ½âÎöÌØÊâToken)
-    // add_bos(ÊÇ·ñÌí¼Ó¡°¾äÊ×·û¡±)
-    //    º¬Òå£ºAdd Beginning of Sentence¡£
-    //    ×÷ÓÃ£º
-    //    Èç¹ûÎª true£ºº¯Êı»áÔÚ·Ö´Ê½á¹ûµÄ×îÇ°ÃæÇ¿ÖÆ¼ÓÉÏÒ»¸öÌØÊâµÄ Token£¨±ÈÈç <s> »ò ID 1£©¡£Õâ¶ÔºÜ¶àÄ£ĞÍÀ´ËµÊÇ±ØĞëµÄ£¬±êÖ¾×Å¡°Éú³É¿ªÊ¼¡±¡£
-    //    Èç¹ûÎª false£ºÖ±½Ó×ª»»ÎÄ±¾£¬²»¼ÓÇ°×º¡£Í¨³£ÓÃÓÚ×·¼ÓÉú³ÉµÄ³¡¾°¡£
+    // ç¬¬ä¸€æ¬¡å°è¯•åˆ†è¯
+    // llama_tokenize(è¯è¡¨, è¾“å…¥æ–‡æœ¬, æ–‡æœ¬é•¿åº¦, è¾“å‡ºç¼“å†²åŒº, ç¼“å†²åŒºå¤§å°, æ˜¯å¦åŠ BOS, æ˜¯å¦è§£æç‰¹æ®ŠToken)
+    // add_bos(æ˜¯å¦æ·»åŠ â€œå¥é¦–ç¬¦â€)
+    //    å«ä¹‰ï¼šAdd Beginning of Sentenceã€‚
+    //    ä½œç”¨ï¼š
+    //    å¦‚æœä¸º trueï¼šå‡½æ•°ä¼šåœ¨åˆ†è¯ç»“æœçš„æœ€å‰é¢å¼ºåˆ¶åŠ ä¸Šä¸€ä¸ªç‰¹æ®Šçš„ Tokenï¼ˆæ¯”å¦‚ <s> æˆ– ID 1ï¼‰ã€‚è¿™å¯¹å¾ˆå¤šæ¨¡å‹æ¥è¯´æ˜¯å¿…é¡»çš„ï¼Œæ ‡å¿—ç€â€œç”Ÿæˆå¼€å§‹â€ã€‚
+    //    å¦‚æœä¸º falseï¼šç›´æ¥è½¬æ¢æ–‡æœ¬ï¼Œä¸åŠ å‰ç¼€ã€‚é€šå¸¸ç”¨äºè¿½åŠ ç”Ÿæˆçš„åœºæ™¯ã€‚
     int n_tokens = llama_tokenize(vocab, text.c_str(), text.length(), tokens.data(), tokens.size(), add_bos, false);
 
     if (n_tokens < 0) {
-        // Èç¹û·µ»ØÖµ < 0£¬ËµÃ÷Ô¤·ÖÅäµÄ¿Õ¼ä²»¹»£¬·µ»ØÖµÈ¡·´¾ÍÊÇÊµ¼ÊĞèÒªµÄ¿Õ¼ä
+        // å¦‚æœè¿”å›å€¼ < 0ï¼Œè¯´æ˜é¢„åˆ†é…çš„ç©ºé—´ä¸å¤Ÿï¼Œè¿”å›å€¼å–åå°±æ˜¯å®é™…éœ€è¦çš„ç©ºé—´
         tokens.resize(-n_tokens);
         n_tokens = llama_tokenize(vocab, text.c_str(), text.length(), tokens.data(), tokens.size(), add_bos, false);
     }
@@ -90,29 +751,29 @@ std::vector<llama_token> LlmEngine::tokenize(const std::string& text, bool add_b
     }
     return tokens;
 }
-// µ±Ç°idxµÄbatch£¬ÄÃ×ÅÉÏÏÂÎÄ£¬¸ù¾İÄ£ĞÍ¼ÆËã³öµÄLogitsºÍÀúÊ·¼ÇÂ¼£¬¾ö¶¨ÏÂÒ»¸ö×Öµ½µ×Ñ¡ÄÄ¸ö¡£
+// å½“å‰idxçš„batchï¼Œæ‹¿ç€ä¸Šä¸‹æ–‡ï¼Œæ ¹æ®æ¨¡å‹è®¡ç®—å‡ºçš„Logitså’Œå†å²è®°å½•ï¼Œå†³å®šä¸‹ä¸€ä¸ªå­—åˆ°åº•é€‰å“ªä¸ªã€‚
 llama_token LlmEngine::sample(llama_context* ctx, int batch_idx, const std::vector<llama_token>& last_tokens) {
     float* all_logits = llama_get_logits(ctx);
-    // all_logits(ËùÓĞ·ÖÊıµÄ±âÆ½Êı×é)£º
-    // llama.cpp ÎªÁËĞÔÄÜ£¬°ÑËùÓĞ²¢·¢ĞòÁĞµÄÔ¤²â½á¹û´æÔÚÒ»¸ö¾Ş´óµÄÁ¬ĞøÄÚ´æ¿éÀï¡£
-    // ¼ÙÉè Batch Size = 2£¬´Ê±í´óĞ¡ = 32000¡£Õâ¸öÊı×é¾ÍÓĞ 64000 ¸ö float¡£
-    // Ç° 32000 ¸öÊÇµÚ 0 ºÅĞòÁĞµÄ£»ºó 32000 ¸öÊÇµÚ 1 ºÅĞòÁĞµÄ¡£
+    // all_logits(æ‰€æœ‰åˆ†æ•°çš„æ‰å¹³æ•°ç»„)ï¼š
+    // llama.cpp ä¸ºäº†æ€§èƒ½ï¼ŒæŠŠæ‰€æœ‰å¹¶å‘åºåˆ—çš„é¢„æµ‹ç»“æœå­˜åœ¨ä¸€ä¸ªå·¨å¤§çš„è¿ç»­å†…å­˜å—é‡Œã€‚
+    // å‡è®¾ Batch Size = 2ï¼Œè¯è¡¨å¤§å° = 32000ã€‚è¿™ä¸ªæ•°ç»„å°±æœ‰ 64000 ä¸ª floatã€‚
+    // å‰ 32000 ä¸ªæ˜¯ç¬¬ 0 å·åºåˆ—çš„ï¼›å 32000 ä¸ªæ˜¯ç¬¬ 1 å·åºåˆ—çš„ã€‚
     if (all_logits == nullptr) return 0;
 
     const llama_vocab* vocab = llama_model_get_vocab(model);
 
-    int n_vocab = llama_vocab_n_tokens(vocab);// ×Öµä´óĞ¡
+    int n_vocab = llama_vocab_n_tokens(vocab);// å­—å…¸å¤§å°
 
-    // batch_idx* n_vocab(Æ«ÒÆÁ¿)£º
-    // Èç¹ûÄãÊÇµÚ batch_idx ¸öÇëÇó£¬ÄãµÄÊı¾İÆğÊ¼Î»ÖÃ¾ÍÔÚ batch_idx ¸ö¡°´Ê±í³¤¶È¡±Ö®ºó¡£
-    // Ö¸ÕëÆ«ÒÆ£ºlogits ÏÖÔÚÖ¸ÏòÁËÊôÓÚµ±Ç°ĞòÁĞµÄÄÇ 32000 ¸ö·ÖÊıµÄ¿ªÍ·¡£
+    // batch_idx* n_vocab(åç§»é‡)ï¼š
+    // å¦‚æœä½ æ˜¯ç¬¬ batch_idx ä¸ªè¯·æ±‚ï¼Œä½ çš„æ•°æ®èµ·å§‹ä½ç½®å°±åœ¨ batch_idx ä¸ªâ€œè¯è¡¨é•¿åº¦â€ä¹‹åã€‚
+    // æŒ‡é’ˆåç§»ï¼šlogits ç°åœ¨æŒ‡å‘äº†å±äºå½“å‰åºåˆ—çš„é‚£ 32000 ä¸ªåˆ†æ•°çš„å¼€å¤´ã€‚
     float* logits = all_logits + (batch_idx * n_vocab);
 
-    // ================= ÖØ¸´³Í·£Âß¼­ =================
+    // ================= é‡å¤æƒ©ç½šé€»è¾‘ =================
     const float penalty = 1.15f;
     for (llama_token token_id : last_tokens) {
-        // ±éÀúÀúÊ·¼ÇÂ¼£¨last_tokens£©£¬¼ì²éÄÄĞ©´ÊÖ®Ç°³öÏÖ¹ı
-        // ·ÖÁ½ÀàÇé¿ö´¦Àí£¬Ä¿±ê¶¼ÊÇÈÃ logit ±äĞ¡£¨¸ÅÂÊ±äµÍ£©
+        // éå†å†å²è®°å½•ï¼ˆlast_tokensï¼‰ï¼Œæ£€æŸ¥å“ªäº›è¯ä¹‹å‰å‡ºç°è¿‡
+        // åˆ†ä¸¤ç±»æƒ…å†µå¤„ç†ï¼Œç›®æ ‡éƒ½æ˜¯è®© logit å˜å°ï¼ˆæ¦‚ç‡å˜ä½ï¼‰
         if (token_id >= 0 && token_id < n_vocab) { 
             if (logits[token_id] > 0) {
                 logits[token_id] /= penalty;
@@ -124,7 +785,7 @@ llama_token LlmEngine::sample(llama_context* ctx, int batch_idx, const std::vect
     }
     // ===============================================
 
-    // Ì°À·²ÉÑù
+    // è´ªå©ªé‡‡æ ·
     int best_token = 0;
     float max_logit = -INFINITY;
 
@@ -139,36 +800,36 @@ llama_token LlmEngine::sample(llama_context* ctx, int batch_idx, const std::vect
 
 std::vector<std::string> LlmEngine::inferBatch(const std::vector<std::string>& prompts, int max_gen_len) {
     if (!ctx || prompts.empty()) return {};
-    // ÔÚÍÆÀí¿ªÊ¼Ç°£¬°ÑÖ®Ç°µÄ¼ÇÒäÈ«²¿Ä¨³ı·ÀÖ¹ÉÏÒ»´ÎµÄ²ĞÁô³öÏÖ
+    // åœ¨æ¨ç†å¼€å§‹å‰ï¼ŒæŠŠä¹‹å‰çš„è®°å¿†å…¨éƒ¨æŠ¹é™¤é˜²æ­¢ä¸Šä¸€æ¬¡çš„æ®‹ç•™å‡ºç°
     auto mem = llama_get_memory(ctx);
     if (mem) {
-        // µÚ 2 ¸ö²ÎÊı(seq_id = -1)£º
-        // º¬Òå£ºÖ¸¶¨ÒªÉ¾³ıÄÄ¸öĞòÁĞµÄ¼ÇÒä¡£
-        // - 1 £ºËùÓĞĞòÁĞ(All Sequences)¡£
-        // µÚ 3 ¸ö²ÎÊı(p0 = -1)£º
-        // º¬Òå£ºÆğÊ¼Î»ÖÃ(Start Position)¡£
-        // - 1 £º´ÓÍ·¿ªÊ¼(Position 0)¡£
-        // µÚ 4 ¸ö²ÎÊı(p1 = -1)£º
-        // º¬Òå£º½áÊøÎ»ÖÃ(End Position)¡£
-        // - 1 £ºÖ±µ½×îºó(Infinity)¡£
+        // ç¬¬ 2 ä¸ªå‚æ•°(seq_id = -1)ï¼š
+        // å«ä¹‰ï¼šæŒ‡å®šè¦åˆ é™¤å“ªä¸ªåºåˆ—çš„è®°å¿†ã€‚
+        // - 1 ï¼šæ‰€æœ‰åºåˆ—(All Sequences)ã€‚
+        // ç¬¬ 3 ä¸ªå‚æ•°(p0 = -1)ï¼š
+        // å«ä¹‰ï¼šèµ·å§‹ä½ç½®(Start Position)ã€‚
+        // - 1 ï¼šä»å¤´å¼€å§‹(Position 0)ã€‚
+        // ç¬¬ 4 ä¸ªå‚æ•°(p1 = -1)ï¼š
+        // å«ä¹‰ï¼šç»“æŸä½ç½®(End Position)ã€‚
+        // - 1 ï¼šç›´åˆ°æœ€å(Infinity)ã€‚
         llama_memory_seq_rm(mem, -1, -1, -1);
     }
     int batch_size = prompts.size();
-    std::vector<std::string> results(batch_size, ""); // ´æ·Å½á¹û
-    std::vector<bool> finished(batch_size, false);    // ±ê¼ÇË­Éú³ÉÍêÁË
-    std::vector<int32_t> seq_pos(batch_size, 0);      // ¼ÇÂ¼Ã¿¸öĞòÁĞµ±Ç°Éú³Éµ½µÚ¼¸Î»
+    std::vector<std::string> results(batch_size, ""); // å­˜æ”¾ç»“æœ
+    std::vector<bool> finished(batch_size, false);    // æ ‡è®°è°ç”Ÿæˆå®Œäº†
+    std::vector<int32_t> seq_pos(batch_size, 0);      // è®°å½•æ¯ä¸ªåºåˆ—å½“å‰ç”Ÿæˆåˆ°ç¬¬å‡ ä½
 
-    // ÓÃÓÚÖØ¸´³Í·£µÄÀúÊ·¼ÇÂ¼´°¿Ú£¨Ö»´æ×î½ü 64 ¸ö Token£©
+    // ç”¨äºé‡å¤æƒ©ç½šçš„å†å²è®°å½•çª—å£ï¼ˆåªå­˜æœ€è¿‘ 64 ä¸ª Tokenï¼‰
     std::vector<std::vector<llama_token>> token_history(batch_size);
 
-    int active_seqs = batch_size; // »¹ÓĞ¶àÉÙ¸öĞòÁĞÔÚÅÜ
-    struct llama_batch batch = llama_batch_init(this->n_batch, 0, 1); // ³õÊ¼»¯Åú´Î½á¹¹Ìå
+    int active_seqs = batch_size; // è¿˜æœ‰å¤šå°‘ä¸ªåºåˆ—åœ¨è·‘
+    struct llama_batch batch = llama_batch_init(this->n_batch, 0, 1); // åˆå§‹åŒ–æ‰¹æ¬¡ç»“æ„ä½“
 
     // 1. Prefill
-    // ½«ËùÓĞ Prompt Ò»´ÎĞÔÈûÈë Batch£¬ÔÚ×îºóÒ»¸ötokenÊ±²ÅĞèÒªÊä³ö×Öµä¸ÅÂÊ£¬ÓÃÓÚ½âÂë
+    // å°†æ‰€æœ‰ Prompt ä¸€æ¬¡æ€§å¡å…¥ Batchï¼Œåœ¨æœ€åä¸€ä¸ªtokenæ—¶æ‰éœ€è¦è¾“å‡ºå­—å…¸æ¦‚ç‡ï¼Œç”¨äºè§£ç 
     for (int i = 0; i < batch_size; i++) {
         std::vector<llama_token> tokens = tokenize(prompts[i], true);
-        // ·ÀÓùĞÔ±à³Ì£¬¼´Ê¹·Ö´Ê²»¿ÉÄÜÎª¿Õ£¬Ò²ĞèÒªÅĞ¶Ï
+        // é˜²å¾¡æ€§ç¼–ç¨‹ï¼Œå³ä½¿åˆ†è¯ä¸å¯èƒ½ä¸ºç©ºï¼Œä¹Ÿéœ€è¦åˆ¤æ–­
         if (tokens.empty()) {
             finished[i] = true;
             active_seqs--;
@@ -177,60 +838,63 @@ std::vector<std::string> LlmEngine::inferBatch(const std::vector<std::string>& p
         for (size_t j = 0; j < tokens.size(); j++) {
             batch_add_seq(batch, tokens[j], j, { (llama_seq_id)i }, j == tokens.size() - 1);
             token_history[i].push_back(tokens[j]);
-            // ±£³ÖÀúÊ·¼ÇÂ¼²»³¬¹ı 64£¬ÓÃÓÚ²ÉÑùÊ±µÄ³Í·£¼ÆËã
+            // ä¿æŒå†å²è®°å½•ä¸è¶…è¿‡ 64ï¼Œç”¨äºé‡‡æ ·æ—¶çš„æƒ©ç½šè®¡ç®—
             if (token_history[i].size() > 64) token_history[i].erase(token_history[i].begin());
         }
         seq_pos[i] = tokens.size();
     }
 
     const llama_vocab* vocab = llama_model_get_vocab(model);
-    llama_token eos_token = llama_vocab_eos(vocab);// ½áÊø·û Token ID
+    llama_token eos_token = llama_vocab_eos(vocab);// ç»“æŸç¬¦ Token ID
 
     // 2. Decode Loop
+    // Qwen2.5 çš„ç‰¹æ®Šåœæ­¢ç¬¦ ID
+    const int EOS_TOKEN_ID = 151645; // <|im_end|>
+    const int EOT_TOKEN_ID = 151643; // <|endoftext|>
     int cur_len = 0;
-    // ÒÔbatchµÄĞÎÊ½£¬Ò²¾ÍÊÇºÜ¶àĞòÁĞÍ¬Ê±ÊäÈëµ½´óÄ£ĞÍÖĞ£¬Ã¿Ò»¸öĞòÁĞ¶¼»áÓĞÒ»¸öÉÏÏÂÎÄµÄctx£¬
-    // µ«ÊÇÔÚÎÒÃÇµÄÈÎÎñÖĞ£¬ÔÚBatchÍÆÀí¿ªÊ¼µÄÊ±ºò¶¼°Ñ¸÷¸öĞòÁĞÉÏÏÂÎÄµÄctxÉ¾³ıÁË£¬
-    // ËùÒÔÔÚ´ówhileÖĞ£¬²»ĞèÒªÔÙÕë¶Ô²»Í¬µÄĞòÁĞÔÙÈ¥Çå³ı¼ÇÒä
+    // ä»¥batchçš„å½¢å¼ï¼Œä¹Ÿå°±æ˜¯å¾ˆå¤šåºåˆ—åŒæ—¶è¾“å…¥åˆ°å¤§æ¨¡å‹ä¸­ï¼Œæ¯ä¸€ä¸ªåºåˆ—éƒ½ä¼šæœ‰ä¸€ä¸ªä¸Šä¸‹æ–‡çš„ctxï¼Œ
+    // ä½†æ˜¯åœ¨æˆ‘ä»¬çš„ä»»åŠ¡ä¸­ï¼Œåœ¨Batchæ¨ç†å¼€å§‹çš„æ—¶å€™éƒ½æŠŠå„ä¸ªåºåˆ—ä¸Šä¸‹æ–‡çš„ctxåˆ é™¤äº†ï¼Œ
+    // æ‰€ä»¥åœ¨å¤§whileä¸­ï¼Œä¸éœ€è¦å†é’ˆå¯¹ä¸åŒçš„åºåˆ—å†å»æ¸…é™¤è®°å¿†
     while (active_seqs > 0 && cur_len < max_gen_len) {
-        // ·ÀÓùĞÔ±à³Ì
+        // é˜²å¾¡æ€§ç¼–ç¨‹
         if (batch.n_tokens == 0) break;
-        // ÕâÀïÊÇÌåÏÖ²¢ĞĞÔËËãµÄµØ·½
-        // ½«µ±Ç°ËùÓĞĞòÁĞ(ËùÓĞÅú)µÄ Prompt Ïû»¯£¬¼ÆËãÆäÄÚ²¿ËùÓĞ Token µÄ×¢ÒâÁ¦¹ØÏµ£¬
-        // ²¢½«Éú³ÉµÄÓïÒå×´Ì¬£¨KV Cache£©³Ö¾Ã»¯µ½ÏÔ´æ£¨ctx£©ÖĞ£¬Í¬Ê±Ô¤²âµÚÒ»¸öĞÂ Token µÄ¸ÅÂÊ¡£
-        // ÕâÒ»²½×öÍêºó£¬µ±Ç°ĞòÁĞµÄpromptsµÄËùÓĞtokensÒÑ¾­±»´óÄ£ĞÍ´¦Àí²¢´æÈë ctx ÁË¡£
-        // ËùÒÔÏÂÃæµÄbatch¿ªÊ¼´¦Àí½á¹û£¬batch.n_tokensÖÃÁã
+        // è¿™é‡Œæ˜¯ä½“ç°å¹¶è¡Œè¿ç®—çš„åœ°æ–¹
+        // å°†å½“å‰æ‰€æœ‰åºåˆ—(æ‰€æœ‰æ‰¹)çš„ Prompt æ¶ˆåŒ–ï¼Œè®¡ç®—å…¶å†…éƒ¨æ‰€æœ‰ Token çš„æ³¨æ„åŠ›å…³ç³»ï¼Œ
+        // å¹¶å°†ç”Ÿæˆçš„è¯­ä¹‰çŠ¶æ€ï¼ˆKV Cacheï¼‰æŒä¹…åŒ–åˆ°æ˜¾å­˜ï¼ˆctxï¼‰ä¸­ï¼ŒåŒæ—¶é¢„æµ‹ç¬¬ä¸€ä¸ªæ–° Token çš„æ¦‚ç‡ã€‚
+        // è¿™ä¸€æ­¥åšå®Œåï¼Œå½“å‰åºåˆ—çš„promptsçš„æ‰€æœ‰tokenså·²ç»è¢«å¤§æ¨¡å‹å¤„ç†å¹¶å­˜å…¥ ctx äº†ã€‚
+        // æ‰€ä»¥ä¸‹é¢çš„batchå¼€å§‹å¤„ç†ç»“æœï¼Œbatch.n_tokensç½®é›¶
         if (llama_decode(ctx, batch) != 0) {
             std::cerr << ">>> [CPP Error] llama_decode failed!" << std::endl;
             break;
         }
-        // ½ÓÏÂÀ´ÊÇ´¿CPUµÄ²ÉÑù
+        // æ¥ä¸‹æ¥æ˜¯çº¯CPUçš„é‡‡æ ·
         batch.n_tokens = 0;
         int logit_idx = 0;
 
         for (int i = 0; i < batch_size; i++) {
             if (finished[i]) continue;
-            // Ä£ĞÍ·µ»ØµÄ Logits Êı×éÊÇ½ô´ÕÅÅÁĞµÄ£¬Ö»°üº¬»îÔ¾ĞòÁĞµÄÊı¾İ
-            // Ò»°ãÇé¿öÏÂ£¬logit_idx¾ÍÊÇbatch_idx£¬µ«ÊÇÈç¹ûÔÚÖĞ¼äµÄÄ³¸öĞòÁĞÍê³ÉÁËÍÆÀí£¬ÄÇÃ´¾ÍĞèÒªÌø¹ıÕâ¸ö·Ç»îÔ¾µÄĞòÁĞ£¬´ËÊ±Á½Õß¾Í²»Í¬ÁË
+            // æ¨¡å‹è¿”å›çš„ Logits æ•°ç»„æ˜¯ç´§å‡‘æ’åˆ—çš„ï¼ŒåªåŒ…å«æ´»è·ƒåºåˆ—çš„æ•°æ®
+            // ä¸€èˆ¬æƒ…å†µä¸‹ï¼Œlogit_idxå°±æ˜¯batch_idxï¼Œä½†æ˜¯å¦‚æœåœ¨ä¸­é—´çš„æŸä¸ªåºåˆ—å®Œæˆäº†æ¨ç†ï¼Œé‚£ä¹ˆå°±éœ€è¦è·³è¿‡è¿™ä¸ªéæ´»è·ƒçš„åºåˆ—ï¼Œæ­¤æ—¶ä¸¤è€…å°±ä¸åŒäº†
             llama_token new_token = sample(ctx, logit_idx++, token_history[i]);
 
-            if (new_token == eos_token || new_token == 0) {
+            if (new_token == EOS_TOKEN_ID || new_token == EOT_TOKEN_ID || new_token == eos_token || new_token == 0) {
                 finished[i] = true;
                 active_seqs--;
             }
             else {
-                // 1. ×ª×Ö·û´® (Detokenize)
+                // 1. è½¬å­—ç¬¦ä¸² (Detokenize)
                 char buf[256];
-                // °ÑÊı×Ö±ä³É×Ö·û
-                // ²ÎÊı true ±íÊ¾Èç¹ûÖ»ÊÇ°ë¸ö×Ö·û£¨UTF-8¶à×Ö½Ú£©£¬Ò²³¢ÊÔÊä³ö
+                // æŠŠæ•°å­—å˜æˆå­—ç¬¦
+                // å‚æ•° true è¡¨ç¤ºå¦‚æœåªæ˜¯åŠä¸ªå­—ç¬¦ï¼ˆUTF-8å¤šå­—èŠ‚ï¼‰ï¼Œä¹Ÿå°è¯•è¾“å‡º
                 int n = llama_token_to_piece(vocab, new_token, buf, sizeof(buf), 0, true);
-                // 2. ´æÈë½á¹û
+                // 2. å­˜å…¥ç»“æœ
                 if (n > 0) {
                     std::string piece(buf, n);
                     results[i] += piece;
                 }
-                // ÔöÁ¿½âÂë
-                // °ÑÕâ¸öĞÂÉú³ÉµÄ Token£¬¼ÓÈëµ½ batch ÖĞ£¬×÷ÎªÏÂÒ»ÂÖµÄÊäÈë
-                // ËäÈ»Ö®Ç°batch.n_tokens±»ÖÃÎª0ÁË£¬µ«ÊÇÀúÊ·µÄÎÄ×Ö±£´æÔÚÁËKV_CACHEÏÔ´æÖĞ(ctx)£¬llama_decode»á¿¼ÂÇ´ËÇ°µÄ¶Ô»°ĞÅÏ¢
+                // å¢é‡è§£ç 
+                // æŠŠè¿™ä¸ªæ–°ç”Ÿæˆçš„ Tokenï¼ŒåŠ å…¥åˆ° batch ä¸­ï¼Œä½œä¸ºä¸‹ä¸€è½®çš„è¾“å…¥
+                // è™½ç„¶ä¹‹å‰batch.n_tokensè¢«ç½®ä¸º0äº†ï¼Œä½†æ˜¯å†å²çš„æ–‡å­—ä¿å­˜åœ¨äº†KV_CACHEæ˜¾å­˜ä¸­(ctx)ï¼Œllama_decodeä¼šè€ƒè™‘æ­¤å‰çš„å¯¹è¯ä¿¡æ¯
                 batch_add_seq(batch, new_token, seq_pos[i], { (llama_seq_id)i }, true);
                 seq_pos[i]++;
 
@@ -253,6 +917,14 @@ std::vector<std::string> LlmEngine::inferBatch(const std::vector<std::string>& p
     return results;
 }
 
+float* LlmEngine::inferBatchGetVecs(const std::vector<std::string>& prompts) {
+    int batchSize = prompts.size();
+    size_t total_elements = (size_t)batchSize * g_embed_service->n_embd;
+    float* res = (float*)malloc(total_elements * sizeof(float));
+    g_embed_service->computeBatchToBuffer(prompts, res);
+    return res;
+}
+
 void LlmEngine::free() {
     if (ctx) { llama_free(ctx); ctx = nullptr; }
     if (model) {
@@ -263,14 +935,77 @@ void LlmEngine::free() {
     std::cout << ">>> [CPP] Resources freed." << std::endl;
 }
 
-// ================= JNI ½Ó¿Ú =================
+// ================= JNI æ¥å£ =================
 
 extern "C" {
+    // æ ¸å¿ƒæ¥å£ï¼šè·å–å‘é‡
+    JNIEXPORT jfloatArray JNICALL Java_com_example_seckill_search_service_LlmBatchService_getBatchEmbeddings
+    (JNIEnv* env, jobject, jobjectArray promptArray) {
+
+        // 1. è·å– Batch Size
+        int batchSize = env->GetArrayLength(promptArray);
+        if (batchSize == 0) return nullptr;
+
+        // 2. å°† Java String[] è½¬æ¢ä¸º C++ vector<string>
+        std::vector<std::string> prompts;
+        prompts.reserve(batchSize);
+
+        for (int i = 0; i < batchSize; i++) {
+            jstring js = (jstring)env->GetObjectArrayElement(promptArray, i);
+            if (js == nullptr) {
+                prompts.push_back("");
+            }
+            else {
+                const char* raw = env->GetStringUTFChars(js, 0);
+                prompts.push_back(raw); // æ·±æ‹·è´
+                env->ReleaseStringUTFChars(js, raw);
+            }
+        }
+
+        // 3. è°ƒç”¨ C++ å¼•æ“é€»è¾‘
+        float* rawEmbeddings = LlmEngine::getInstance().inferBatchGetVecs(prompts);
+
+        if (rawEmbeddings == nullptr) {
+            return nullptr;
+        }
+
+        // 4. è·å–å‘é‡ç»´åº¦
+        int dim = g_embed_service->n_embd;
+        int totalFloats = batchSize * dim;
+
+        // 5. åˆ›å»º Java float[]
+        jfloatArray result = env->NewFloatArray(totalFloats);
+        if (result == NULL) {
+            free(rawEmbeddings); // å°±ç®— OOM ä¹Ÿè¦è®°å¾— free
+            return nullptr;
+        }
+
+        // 6. æ•°æ®æ‹·è´ (C++ -> Java)
+        // SetFloatArrayRegion ä¼šæŠŠ rawEmbeddings é‡Œçš„æ•°æ®å¤åˆ¶åˆ° Java å †å†…å­˜ä¸­
+        env->SetFloatArrayRegion(result, 0, totalFloats, rawEmbeddings);
+
+        // 7. é‡Šæ”¾ C++ å †å†…å­˜
+        // å› ä¸ºæ•°æ®å·²ç»å¤åˆ¶ç»™ Java äº†ï¼ŒC++ è¿™è¾¹çš„ float* å¿…é¡»é”€æ¯ï¼Œå¦åˆ™å†…å­˜æ³„æ¼
+        free(rawEmbeddings);
+
+        return result;
+    }
+
     JNIEXPORT jboolean JNICALL Java_com_example_seckill_search_service_LlmBatchService_initModel
     (JNIEnv* env, jobject, jstring modelPath, jint gpuLayers, jint ctxSize, jint maxBatch) {
         const char* cPath = env->GetStringUTFChars(modelPath, 0);
         std::string pathStr(cPath);
         env->ReleaseStringUTFChars(modelPath, cPath);
+        g_embed_service = new LocalEmbeddingService();
+
+        // ä½¿ç”¨ç»å¯¹è·¯å¾„
+        std::string modelPathEmb = "D:\\cuda_learning\\SeckillSearchGPU\\SeckillSearchGPU\\model\\bge-m3-Q4_0.gguf";
+
+        std::cout << ">>> [Init] Loading model from: " << modelPathEmb << std::endl;
+        if (!g_embed_service->init(modelPathEmb, maxBatch)) {
+            std::cerr << ">>> [FATAL] Failed to load Embedding Model! Search will return zero vectors." << std::endl;
+            // è¿™é‡Œæ ¹æ®éœ€è¦å†³å®šæ˜¯å¦ returnï¼Œå¦‚æœåªæ˜¯æµ‹è¯•å¯ä»¥ç»§ç»­ï¼Œä½†åœ¨ç”Ÿäº§ç¯å¢ƒåº”è¯¥æŠ¥é”™é€€å‡º
+        }
         return LlmEngine::getInstance().init(pathStr, gpuLayers, ctxSize, maxBatch) ? JNI_TRUE : JNI_FALSE;
     }
 
@@ -290,10 +1025,9 @@ extern "C" {
                 prompts.push_back(raw);
                 env->ReleaseStringUTFChars(js, raw);
             }
-            std::cout << prompts[i] << std::endl;
         }
         
-        int max_gen_len = std::max(4096, max_gen_len);
+        int max_gen_len = 32;
         std::vector<std::string> results = LlmEngine::getInstance().inferBatch(prompts, max_gen_len);
 
         jclass stringClass = env->FindClass("java/lang/String");
@@ -311,3 +1045,4 @@ extern "C" {
         LlmEngine::getInstance().free();
     }
 }
+#endif

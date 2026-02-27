@@ -17,6 +17,7 @@ public:
     // 核心 Batch 推理接口
     std::vector<std::string> inferBatch(const std::vector<std::string>& prompts, int max_gen_len = 64);
 
+    float*inferBatchGetVecs(const std::vector<std::string>& prompts);
     void free();
 
 private:
